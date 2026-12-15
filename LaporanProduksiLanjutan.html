@@ -627,22 +627,43 @@ async function fetchPengambilan(fromBound,toBound){
   // basket split SELALU "<kode induk>-N", jadi kalau basket_id tidak match,
   // lucuti akhiran "-N" berulang sampai ketemu kode yang cocok di daftar
   // Pengambilan (juga menangani split berlapis, mis. "-2-1" -> "-2" -> induk).
-  const catByBasket = {};
-  const catByCode = {};
+  // FIX 2026-12-15 (drumbone BP-261208-0111, Parting 8 Des tampil -26 kg padahal
+  // seharusnya 0): pencocokan baris KELUAR ke baris MASUK dulu hanya lewat
+  // basket_id/kode, TANPA melihat urutan waktu. Keranjang hasil produksi yang lahir
+  // di lantai ini (PARTING→CHILLER jam 15:49), lalu ditarik lagi dari Chiller jam
+  // 17:05 dan dikembalikan jam 18:16, terhitung dua kali sebagai "balik ke Chiller"
+  // (baris 15:49 ikut dikurangkan padahal terjadi SEBELUM keranjang masuk). Sekarang
+  // baris keluar hanya dianggap sisa/passthrough kalau waktunya SETELAH (atau sama
+  // dengan) waktu masuk keranjang itu; kalau lebih awal berarti itu hasil produksi
+  // yang lahir di sini dan sudah ditangani fetchHasil(). Kategori asal diambil dari
+  // masuk terakhir sebelum waktu keluar (keranjang yang sama bisa masuk >1x sehari).
+  const arrivals = [];
   [...fromMov, ...fromThaw].forEach(r=>{
-    if(r.basketId) catByBasket[r.basketId] = r.cat;
-    if(r.basketCode) catByCode[r.basketCode] = r.cat;
+    arrivals.push({
+      basketId: r.basketId,
+      code: r.basketCode,
+      cat: r.cat,
+      at: r.confirmedAt ? new Date(r.confirmedAt).getTime() : -Infinity
+    });
   });
-  function rootCat(basketId, basketCode){
-    if(basketId && catByBasket[basketId]) return catByBasket[basketId];
+  arrivals.sort((a,b)=>a.at-b.at);
+  function rootCat(basketId, basketCode, outAt){
+    const t = outAt ? new Date(outAt).getTime() : Infinity;
+    // kode keranjang + induk-induknya ("-2-1" -> "-2" -> induk), utk pengiriman sebagian
+    const codes = [];
     let code = basketCode;
     while(code){
-      if(catByCode[code]) return catByCode[code];
+      codes.push(code);
       const m = /^(.*)-\d+$/.exec(code);
-      if(!m) return undefined;
+      if(!m) break;
       code = m[1];
     }
-    return undefined;
+    let found;
+    arrivals.forEach(a=>{
+      if(a.at > t) return; // masuk SETELAH keluar → bukan pasangan baris keluar ini
+      if((basketId && a.basketId === basketId) || (a.code && codes.includes(a.code))) found = a; // arrivals urut waktu → ambil yang terakhir
+    });
+    return found ? found.cat : undefined;
   }
 
   // Pisahkan setiap keranjang KELUAR jadi salah satu dari dua kasus (lihat komentar
@@ -657,7 +678,7 @@ async function fetchPengambilan(fromBound,toBound){
   const passthroughOut = [];
   keluarData.forEach(r => {
     if(!r.basket_id) return;
-    const origCat = rootCat(r.basket_id, r.baskets?.basket_code);
+    const origCat = rootCat(r.basket_id, r.baskets?.basket_code, r.confirmed_at);
     if(origCat === undefined) return;
     const qty = Number(r.qty_pindah)||0;
     const kg  = Number(r.kg_pindah)||0;
